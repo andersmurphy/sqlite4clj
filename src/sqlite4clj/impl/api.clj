@@ -158,14 +158,16 @@
         {:filename filename
          :code     code-name
          :message  code-name}))
-    (let [ex         (try
-                       (sqlite-ex-info pdb code {:filename filename})
-                       (catch Throwable t t))
-          close-code (close pdb)]
-      (when-not (sqlite-ok? close-code)
-        ;; The handle is still open, so its message is still valid.
-        (Throwable/.addSuppressed ex
-          (sqlite-ex-info pdb close-code {:filename filename})))
+    (let [ex (try
+               (sqlite-ex-info pdb code {:filename filename})
+               (catch Throwable t t))]
+      ;; The handle has no statements, so sqlite3_close cannot refuse it.
+      (try
+        (close pdb)
+        (catch Throwable close-failure
+          ;; A throwable cannot suppress itself.
+          (when-not (identical? ex close-failure)
+            (Throwable/.addSuppressed ex close-failure))))
       ex)))
 
 (ffi/defcfn open-v2 {:library sqlite-library}

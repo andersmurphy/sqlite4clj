@@ -21,6 +21,17 @@
     1 ;; starts at 1
     params))
 
+(defn- cleanup!
+  "Calls f to clean up after the failure t. When f throws, its throwable is
+  added to t as a suppressed exception, so t stays the error that the caller
+  gets. A throwable cannot suppress itself, so t itself is not added."
+  [t f]
+  (try
+    (f)
+    (catch Throwable cleanup-failure
+      (when-not (identical? t cleanup-failure)
+        (Throwable/.addSuppressed t cleanup-failure)))))
+
 (defn prepare
   ([pdb sql]
    (let [stmt (api/prepare-v3 pdb sql)]
@@ -38,7 +49,7 @@
                (range 0 col-count)))))
        (catch Throwable t
          ;; No caller received stmt, so nothing else can finalize it.
-         (api/finalize stmt)
+         (cleanup! t #(api/finalize stmt))
          (throw t))))))
 
 (defn prepare-cached [{:keys [pdb stmt-cache]} query]
@@ -149,14 +160,17 @@
   open after its reset, and sqlite3_close refuses a connection that has an
   open statement. So a connection that fails to initialize could not close."
   [conn query result-set-fn]
-  (let [{:keys [stmt col-metadata]} (prepare (:pdb conn) (first query))]
-    (try
-      (bind stmt (subvec query 1))
-      (step-results conn stmt col-metadata query result-set-fn)
-      (finally
-        ;; The result can repeat the last step error. SQLite releases the
-        ;; statement in all cases.
-        (api/finalize stmt)))))
+  (let [{:keys [stmt col-metadata]} (prepare (:pdb conn) (first query))
+        result (try
+                 (bind stmt (subvec query 1))
+                 (step-results conn stmt col-metadata query result-set-fn)
+                 (catch Throwable t
+                   ;; The result can repeat the last step error. SQLite
+                   ;; releases the statement in all cases.
+                   (cleanup! t #(api/finalize stmt))
+                   (throw t)))]
+    (api/finalize stmt)
+    result))
 
 (def default-pragma
   {:cache_size   15625
@@ -243,12 +257,7 @@
   attempted. A close failure is added to t as a suppressed exception, so t
   stays the error that the caller gets."
   [t pdbs]
-  (run! (fn [pdb]
-          (try
-            (close-unreturned! pdb)
-            (catch Throwable close-failure
-              (Throwable/.addSuppressed t close-failure))))
-    pdbs)
+  (run! (fn [pdb] (cleanup! t #(close-unreturned! pdb))) pdbs)
   t)
 
 (defn new-conn! [db-name {:keys [pragma read-only vfs default-result-set-fn
@@ -277,6 +286,7 @@
                :or   {pool-size
                       (Runtime/.availableProcessors (Runtime/getRuntime))}
                :as   opts}]]
+  (assert (integer? pool-size))
   (let [pool  (LinkedBlockingQueue/new ^int pool-size)
         ;; Eager, so that a failure can close the connections opened before it.
         conns (reduce
