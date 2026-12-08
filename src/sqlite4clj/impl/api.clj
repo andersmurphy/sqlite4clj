@@ -165,7 +165,9 @@
       (try
         (close pdb)
         (catch Throwable close-failure
-          (Throwable/.addSuppressed ex close-failure)))
+          ;; A throwable cannot suppress itself.
+          (when-not (identical? ex close-failure)
+            (Throwable/.addSuppressed ex close-failure))))
       ex)))
 
 (ffi/defcfn open-v2 {:library sqlite-library}

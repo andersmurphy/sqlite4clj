@@ -133,7 +133,16 @@
       (is (not (zero? (first (first closes)))))
       (is (= 0 (second (first closes)))))
     (testing "a close that throws does not replace the open error"
-      (is (= [cleanup-failure] (vec (Throwable/.getSuppressed result)))))))
+      (is (= [cleanup-failure] (vec (Throwable/.getSuppressed result)))))
+    (testing "a close that throws the error of a failed diagnostic itself"
+      (let [diagnostic-failure (ex-info "diagnostic" {})
+            {:keys [result closes]}
+            (observe {:on-close (fn [_ _] (throw diagnostic-failure))}
+                     #(with-redefs [api/sqlite-ex-info (fn [& _] (throw diagnostic-failure))]
+                        (api/open-v2 filename SQLITE_OPEN_READWRITE_CREATE nil)))]
+        (is (identical? diagnostic-failure result))
+        (is (= [] (vec (Throwable/.getSuppressed result))))
+        (is (= [0] (mapv second closes)))))))
 
 (deftest failed-open-without-a-handle-uses-the-result-code
   (let [calls (atom [])
