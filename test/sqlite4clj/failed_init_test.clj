@@ -43,10 +43,12 @@
   - :open-flags replaces the flags of each open.
   - :fail-at [n t] throws t in place of the first prepare on the nth opened
     connection, after that open succeeded.
+  - :on-finalize is called with the result code of each finalize, after the
+    real finalize.
   - :on-close is called with the address of each closed handle and the
     addresses of the opened handles, after the real close."
   ([f] (observe {} f))
-  ([{:keys [open-flags fail-at on-close]} f]
+  ([{:keys [open-flags fail-at on-finalize on-close]} f]
    (let [opens      (atom [])
          prepared   (atom [])
          finalized  (atom [])
@@ -70,7 +72,10 @@
                               stmt))
            api/finalize   (fn [stmt]
                             (swap! finalized conj (ffi/address stmt))
-                            (finalize stmt))
+                            (let [code (finalize stmt)]
+                              (when on-finalize
+                                (on-finalize code))
+                              code))
            api/close      (fn [pdb]
                             (let [code (close pdb)]
                               (swap! closes conj [(ffi/address pdb) code])
@@ -113,9 +118,11 @@
         (:connections pool)))
 
 (deftest failed-open-closes-the-handle-that-sqlite-allocated
-  (let [filename (path "missing/directory/test.db")
+  (let [filename        (path "missing/directory/test.db")
+        cleanup-failure (ex-info "cleanup" {})
         {:keys [result opens closes]}
-        (observe #(api/open-v2 filename SQLITE_OPEN_READWRITE_CREATE nil))]
+        (observe {:on-close (fn [_ _] (throw cleanup-failure))}
+                 #(api/open-v2 filename SQLITE_OPEN_READWRITE_CREATE nil))]
     (is (= {:filename filename
             :code     "unable to open database file"
             :message  "unable to open database file"}
@@ -124,7 +131,9 @@
       (is (= [] opens))
       (is (= 1 (count closes)))
       (is (not (zero? (first (first closes)))))
-      (is (= 0 (second (first closes)))))))
+      (is (= 0 (second (first closes)))))
+    (testing "a close that throws does not replace the open error"
+      (is (= [cleanup-failure] (vec (Throwable/.getSuppressed result)))))))
 
 (deftest failed-open-without-a-handle-uses-the-result-code
   (let [calls (atom [])
@@ -151,13 +160,18 @@
       (is (closed-once-ok? opens closes))))
 
   (testing "A read-only open fails to set the WAL journal mode after earlier
-            pragmas prepared statements."
-    (let [filename (path "delete-journal.db")
-          seed     (api/open-v2 filename SQLITE_OPEN_READWRITE_CREATE nil)]
+            pragmas prepared statements, and the finalize after the failed
+            step throws."
+    (let [filename        (path "delete-journal.db")
+          seed            (api/open-v2 filename SQLITE_OPEN_READWRITE_CREATE nil)
+          cleanup-failure (ex-info "cleanup" {})]
       (exec! seed "CREATE TABLE seed (id INTEGER PRIMARY KEY)")
       (is (= 0 (api/close seed)))
       (let [{:keys [result opens prepared finalized closes]}
-            (observe {:open-flags SQLITE_OPEN_READONLY}
+            (observe {:open-flags  SQLITE_OPEN_READONLY
+                      :on-finalize (fn [code]
+                                     (when-not (zero? code)
+                                       (throw cleanup-failure)))}
                      #(d/new-conn! filename
                                    {:default-result-set-fn d/unwrap-result-set-fn}))]
         (is (= {:sql     "pragma journal_mode=WAL"
@@ -165,10 +179,26 @@
                 :code    "attempt to write a readonly database"
                 :message "attempt to write a readonly database"}
                (ex-data result)))
+        (is (= [cleanup-failure] (vec (Throwable/.getSuppressed result))))
         (is (< 1 (count prepared)))
         (is (= prepared finalized))
         (is (= 1 (count opens)))
-        (is (closed-once-ok? opens closes))))))
+        (is (closed-once-ok? opens closes)))))
+
+  (testing "A failure to read the column metadata of a pragma statement, with a
+            finalize that throws."
+    (let [injected        (ex-info "injected" {})
+          cleanup-failure (ex-info "cleanup" {})
+          {:keys [result opens prepared finalized closes]}
+          (observe {:on-finalize (fn [_] (throw cleanup-failure))}
+                   #(with-redefs [api/column-count (fn [_] (throw injected))]
+                      (d/new-conn! (path "metadata.db")
+                                   {:default-result-set-fn d/unwrap-result-set-fn})))]
+      (is (identical? injected result))
+      (is (= [cleanup-failure] (vec (Throwable/.getSuppressed result))))
+      (is (= 1 (count prepared)))
+      (is (= prepared finalized))
+      (is (closed-once-ok? opens closes)))))
 
 (deftest pool-that-fails-closes-every-connection-it-opened
   (testing "The third connection of a pool fails."
@@ -190,14 +220,17 @@
       (is (= 3 (count opens)))
       (is (closed-once-ok? opens closes))))
 
-  (testing "A failed close does not replace the error or stop other closes."
+  (testing "A failed close does not replace the error or stop other closes,
+            also when it throws the error itself."
     (let [injected        (ex-info "injected" {})
           cleanup-failure (ex-info "cleanup" {})
           {:keys [result opens closes]}
           (observe {:fail-at  [3 injected]
-                    :on-close (fn [address opens]
-                                (when (= address (first opens))
-                                  (throw cleanup-failure)))}
+                    :on-close (fn [address [first-open second-open]]
+                                (condp = address
+                                  first-open  (throw cleanup-failure)
+                                  second-open (throw injected)
+                                  nil))}
                    #(d/init-pool! (path "cleanup.db")
                                   {:pool-size 3 :default-result-set-fn d/unwrap-result-set-fn}))]
       (is (identical? injected result))
