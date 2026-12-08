@@ -23,18 +23,23 @@
 
 (defn prepare
   ([pdb sql]
-   (let [stmt      (api/prepare-v3 pdb sql)
-         col-count (int #_{:clj-kondo/ignore [:type-mismatch]}
-                     (api/column-count stmt))]
-     (cond-> {:stmt stmt}
-       (> col-count 0)
-       (assoc :col-metadata
-         (mapv (fn [c]
-                 {:database (api/column-database-name stmt c)
-                  :table    (api/column-table-name stmt c)
-                  :origin   (api/column-origin-name stmt c)
-                  :alias    (api/column-name stmt c)})
-           (range 0 col-count)))))))
+   (let [stmt (api/prepare-v3 pdb sql)]
+     (try
+       (let [col-count (int #_{:clj-kondo/ignore [:type-mismatch]}
+                         (api/column-count stmt))]
+         (cond-> {:stmt stmt}
+           (> col-count 0)
+           (assoc :col-metadata
+             (mapv (fn [c]
+                     {:database (api/column-database-name stmt c)
+                      :table    (api/column-table-name stmt c)
+                      :origin   (api/column-origin-name stmt c)
+                      :alias    (api/column-name stmt c)})
+               (range 0 col-count)))))
+       (catch Throwable t
+         ;; No caller received stmt, so nothing else can finalize it.
+         (api/finalize stmt)
+         (throw t))))))
 
 (defn prepare-cached [{:keys [pdb stmt-cache]} query]
   (let [sql    (first query)
@@ -91,6 +96,31 @@
         (recur (inc n)
           (conj! cols (get-column-val stmt n)))))))
 
+(defn- step-results
+  "Steps stmt through result-set-fn. The caller resets or finalizes stmt."
+  [conn stmt col-metadata query result-set-fn]
+  (let [n-cols        (int
+                        #_{:clj-kondo/ignore [:type-mismatch]}
+                        (api/column-count stmt))
+        result-set-fn (or result-set-fn (:default-result-set-fn conn))]
+    (result-set-fn col-metadata
+      (reify
+        clojure.lang.IReduceInit
+        (reduce [_ f init]
+          (loop [ret init]
+            (let [code (int
+                         #_{:clj-kondo/ignore [:type-mismatch]}
+                         (api/step stmt))]
+              (case code
+                100 (let [result (f ret (column stmt n-cols))]
+                      (if (reduced? result)
+                        @result
+                        (recur result)))
+                101 ret
+                (throw (api/sqlite-ex-info (:pdb conn) code
+                         {:sql    (first query)
+                          :params (subvec query 1)}))))))))))
+
 (defn- q* [conn query result-set-fn]
   ;; sqlite4clj uses -DSQLITE_THREADSAFE=2 which means sqlite4clj is
   ;; responsible for serializing access to database connections and prepared
@@ -111,27 +141,22 @@
   (locking conn
     (let [{:keys [stmt col-metadata]} (prepare-cached conn query)]
       (with-stmt-reset [stmt stmt]
-        (let [n-cols        (int
-                              #_{:clj-kondo/ignore [:type-mismatch]}
-                              (api/column-count stmt))
-              result-set-fn (or result-set-fn (:default-result-set-fn conn))]
-          (result-set-fn col-metadata
-            (reify
-              clojure.lang.IReduceInit
-              (reduce [_ f init]
-                (loop [ret init]
-                  (let [code (int
-                               #_{:clj-kondo/ignore [:type-mismatch]}
-                               (api/step stmt))]
-                    (case code
-                      100 (let [result (f ret (column stmt n-cols))]
-                            (if (reduced? result)
-                              @result
-                              (recur result)))
-                      101 ret
-                      (throw (api/sqlite-ex-info (:pdb conn) code
-                               {:sql    (first query)
-                                :params (subvec query 1)})))))))))))))
+        (step-results conn stmt col-metadata query result-set-fn)))))
+
+(defn- q-init
+  "Runs query on a connection that is not yet returned, with a statement that
+  is finalized before this returns, also on failure. A cached statement stays
+  open after its reset, and sqlite3_close refuses a connection that has an
+  open statement. So a connection that fails to initialize could not close."
+  [conn query result-set-fn]
+  (let [{:keys [stmt col-metadata]} (prepare (:pdb conn) (first query))]
+    (try
+      (bind stmt (subvec query 1))
+      (step-results conn stmt col-metadata query result-set-fn)
+      (finally
+        ;; The result can repeat the last step error. SQLite releases the
+        ;; statement in all cases.
+        (api/finalize stmt)))))
 
 (def default-pragma
   {:cache_size   15625
@@ -204,31 +229,65 @@
                  result-set)]
     (when (seq result) result)))
 
+(defn- close-unreturned!
+  "Closes the connection pdb that no caller received. Its statements are
+  finalized, so the close must succeed."
+  [pdb]
+  (let [code (api/close pdb)]
+    (when-not (api/sqlite-ok? code)
+      ;; A refused close leaves pdb open, so its message is still valid.
+      (throw (api/sqlite-ex-info pdb code {})))))
+
+(defn- unwind!
+  "Closes each of pdbs after the failure t, and returns t. Every close is
+  attempted. A close failure is added to t as a suppressed exception, so t
+  stays the error that the caller gets."
+  [t pdbs]
+  (run! (fn [pdb]
+          (try
+            (close-unreturned! pdb)
+            (catch Throwable close-failure
+              (Throwable/.addSuppressed t close-failure))))
+    pdbs)
+  t)
+
 (defn new-conn! [db-name {:keys [pragma read-only vfs default-result-set-fn
                                  limits]}]
-  (let [flags           (if read-only
-                          ;; SQLITE_OPEN_READONLY
-                          0x00000001
-                          ;; SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-                          (bit-or 0x00000002 0x00000004))
-        *pdb            (api/open-v2 db-name flags vfs)
-        statement-cache (cache/fifo-cache-factory {} :threshold 512)
-        conn            {:pdb                   *pdb
-                         :stmt-cache            statement-cache
-                         :default-result-set-fn default-result-set-fn}]
-    (set-limits conn limits)
-    (->> (pragma->set-pragma-query pragma read-only)
-      (run! #(q* conn % default-result-set-fn)))
-    conn))
+  (let [flags (if read-only
+                ;; SQLITE_OPEN_READONLY
+                0x00000001
+                ;; SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+                (bit-or 0x00000002 0x00000004))
+        *pdb  (api/open-v2 db-name flags vfs)]
+    ;; The connection is ours until it is returned, so close it on failure.
+    (try
+      (let [statement-cache (cache/fifo-cache-factory {} :threshold 512)
+            conn            {:pdb                   *pdb
+                             :stmt-cache            statement-cache
+                             :default-result-set-fn default-result-set-fn}]
+        (set-limits conn limits)
+        (->> (pragma->set-pragma-query pragma read-only)
+          (run! #(q-init conn % default-result-set-fn)))
+        conn)
+      (catch Throwable t
+        (throw (unwind! t [*pdb]))))))
 
 (defn init-pool!
   [db-name & [{:keys [pool-size]
                :or   {pool-size
                       (Runtime/.availableProcessors (Runtime/getRuntime))}
                :as   opts}]]
-  (let [conns (repeatedly pool-size
-                (fn [] (new-conn! db-name opts)))
-        pool  (LinkedBlockingQueue/new ^int pool-size)]
+  (let [pool  (LinkedBlockingQueue/new ^int pool-size)
+        ;; Eager, so that a failure can close the connections opened before it.
+        conns (reduce
+                (fn [conns _]
+                  (conj conns
+                    (try
+                      (new-conn! db-name opts)
+                      (catch Throwable t
+                        ;; new-conn! has closed its own connection.
+                        (throw (unwind! t (map :pdb conns)))))))
+                [] (range pool-size))]
     (run! #(BlockingQueue/.add pool %) conns)
     {:conn-pool   pool
      :connections conns
@@ -268,13 +327,17 @@
         ;; Pool of read connections
         reader (if (= ":memory:" url)
                  writer
-                 (init-pool! url
-                   {:read-only             true
-                    :pool-size             pool-size
-                    :pragma                pragma
-                    :limits                limits
-                    :vfs                   vfs
-                    :default-result-set-fn default-result-set-fn}))]
+                 (try
+                   (init-pool! url
+                     {:read-only             true
+                      :pool-size             pool-size
+                      :pragma                pragma
+                      :limits                limits
+                      :vfs                   vfs
+                      :default-result-set-fn default-result-set-fn})
+                   (catch Throwable t
+                     ;; init-pool! has closed its own connections.
+                     (throw (unwind! t (map :pdb (:connections writer)))))))]
     {:writer   writer
      :reader   reader
      ;; Prevents application function callback pointers from getting

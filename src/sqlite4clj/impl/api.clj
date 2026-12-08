@@ -141,24 +141,48 @@
 (defn sqlite-ok? [code]
   (= code 0))
 
+(ffi/defcfn close {:library sqlite-library}
+  "sqlite3_close"
+  [:pointer] :int)
+
+(defn- open-ex-info
+  "Returns the exception for a failed sqlite3_open_v2 and releases its handle.
+  SQLite allocates a handle for most failed opens, and only the caller can
+  close it (https://sqlite.org/c3ref/open.html). The error message is read
+  from that handle before the close. A NULL handle means that SQLite could not
+  allocate one, so only the result code describes the failure."
+  [pdb code filename]
+  (if (ffi/null? pdb)
+    (let [code-name (errstr code)]
+      (ex-info (str "SQLite error: " code-name "\n" code-name)
+        {:filename filename
+         :code     code-name
+         :message  code-name}))
+    (let [ex         (try
+                       (sqlite-ex-info pdb code {:filename filename})
+                       (catch Throwable t t))
+          close-code (close pdb)]
+      (when-not (sqlite-ok? close-code)
+        ;; The handle is still open, so its message is still valid.
+        (Throwable/.addSuppressed ex
+          (sqlite-ex-info pdb close-code {:filename filename})))
+      ex)))
+
 (ffi/defcfn open-v2 {:library sqlite-library}
   "sqlite3_open_v2" [:string :pointer :int :string] :int
   sqlite3-open-native
   [filename flags vfs]
   (with-open [arena (ffi/confined-arena)]
-    (let [pdb           (ffi/alloc arena :pointer)
+    (let [ppdb          (ffi/alloc arena :pointer)
           filename-utf8 (String/new (String/.getBytes filename "UTF-8") "UTF-8")
           vfs-utf8      (when vfs
                           (String/new (String/.getBytes vfs "UTF-8") "UTF-8"))
           code          (sqlite3-open-native filename-utf8
-                          pdb flags vfs-utf8)]
+                          ppdb flags vfs-utf8)
+          pdb           (ffi/read ppdb :pointer)]
       (if (sqlite-ok? code)
-        (ffi/read pdb :pointer)
-        (throw (sqlite-ex-info pdb code {:filename filename}))))))
-
-(ffi/defcfn close {:library sqlite-library}
-  "sqlite3_close"
-  [:pointer] :int)
+        pdb
+        (throw (open-ex-info pdb code filename))))))
 
 (ffi/defcfn prepare-v3 {:library sqlite-library}
   "sqlite3_prepare_v3"
