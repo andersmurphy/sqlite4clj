@@ -271,15 +271,59 @@
     ;; The connection is ours until it is returned, so close it on failure.
     (try
       (let [statement-cache (cache/fifo-cache-factory {} :threshold 512)
+            evicted-stmts   (atom [])
             conn            {:pdb                   *pdb
                              :stmt-cache            statement-cache
+                             :evicted-stmts         evicted-stmts
                              :default-result-set-fn default-result-set-fn}]
+        ;; The cache does not finalize the statement of a value that it
+        ;; evicts, so the pool close must. Only an eviction changes the cache
+        ;; and keeps its size.
+        (add-watch statement-cache ::evictions
+          (fn [_ _ old new]
+            (when (and (not (identical? old new)) (= (count old) (count new)))
+              (swap! evicted-stmts into
+                (keep (fn [[sql v]] (when-not (contains? new sql) v)))
+                old))))
         (set-limits conn limits)
         (->> (pragma->set-pragma-query pragma read-only)
           (run! #(q-init conn % default-result-set-fn)))
         conn)
       (catch Throwable t
         (throw (unwind! t [*pdb]))))))
+
+(defn- close-conn!
+  "Finalizes the statements that the driver prepared on conn, then closes it.
+  The statements that a virtual table, for example FTS5, prepared are left to
+  sqlite3_close, which finalizes them when it disconnects the table. A second
+  finalize is a double free."
+  [{:keys [pdb stmt-cache evicted-stmts]}]
+  (run! api/finalize
+    (keep (fn [v]
+            ;; An unrealized delay has no statement, and a failed prepare
+            ;; leaves a delay that throws.
+            (when (or (not (delay? v)) (realized? v))
+              (:stmt (try (force v) (catch Throwable _ nil)))))
+      (concat (vals @stmt-cache) @evicted-stmts)))
+  (let [code (api/close pdb)]
+    (when-not (api/sqlite-ok? code)
+      (throw (api/sqlite-ex-info pdb code {})))))
+
+(defn- pool-close
+  "Returns the :close function of a pool of conns. It closes each of conns,
+  and throws the first failure with the later ones suppressed. Only the first
+  call closes: init-db! gives the same pool as :writer and :reader for
+  \":memory:\", and a second sqlite3_close of a closed handle is a use after
+  free."
+  [conns]
+  (let [closed (atom false)]
+    (fn []
+      (when (compare-and-set! closed false true)
+        (when-let [[t & more] (seq (into [] (keep #(try (close-conn! %) nil
+                                                       (catch Throwable e e)))
+                                         conns))]
+          (run! #(Throwable/.addSuppressed t %) more)
+          (throw t))))))
 
 (defn init-pool!
   [db-name & [{:keys [pool-size]
@@ -301,8 +345,7 @@
     (run! #(BlockingQueue/.add pool %) conns)
     {:conn-pool   pool
      :connections conns
-     :close
-     (fn [] (run! (fn [conn] (api/close (:pdb conn))) conns))}))
+     :close       (pool-close conns)}))
 
 (defn unwrap-result-set-fn
   [col-metadata result-set]
@@ -443,8 +486,6 @@
 
 ;; WAL + single writer enforced at the application layer means you don't need
 ;; to handle SQLITE_BUSY or SQLITE_LOCKED.
-
-;; TODO: finalise prepared statements when shutting down
 
 (defn create-function
   "register a user-defined function with sqlite on all connections.
