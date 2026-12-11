@@ -322,7 +322,8 @@
         (when-let [[t & more] (seq (into [] (keep #(try (close-conn! %) nil
                                                        (catch Throwable e e)))
                                          conns))]
-          (run! #(Throwable/.addSuppressed t %) more)
+          ;; A throwable cannot suppress itself.
+          (run! #(when-not (identical? t %) (Throwable/.addSuppressed t %)) more)
           (throw t))))))
 
 (defn init-pool!

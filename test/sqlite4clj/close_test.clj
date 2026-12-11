@@ -80,3 +80,15 @@
         (is (= (mapv #(vector % SQLITE_BUSY) (handles pool)) closes)))
       (finally
         (is (= [0 0] (mapv (comp api/close :pdb) (:connections pool))))))))
+
+(deftest close-error-of-two-connections-is-thrown-once
+  (let [pool    (d/init-pool! test-db-path {:pool-size 2
+                                            :default-result-set-fn d/unwrap-result-set-fn})
+        failure (ex-info "close" {})]
+    (try
+      (let [result (with-redefs [api/close (fn [_] (throw failure))]
+                     (try ((:close pool)) (catch Throwable t t)))]
+        (is (identical? failure result))
+        (is (= [] (vec (Throwable/.getSuppressed result)))))
+      (finally
+        (is (= [0 0] (mapv (comp api/close :pdb) (:connections pool))))))))
